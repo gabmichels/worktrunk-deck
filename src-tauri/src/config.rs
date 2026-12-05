@@ -397,7 +397,10 @@ const BIN: &str = if cfg!(windows) {
     "git-wt"
 };
 
-/// Resolves the `git-wt` binary and reads its version.
+const WT_BIN: &str = if cfg!(windows) { "wt.exe" } else { "wt" };
+const BINS: [&str; 2] = [BIN, WT_BIN];
+
+/// Resolves the worktrunk binary (`git-wt`, falling back to `wt`) and reads its version.
 ///
 /// GUI processes on macOS and Linux inherit a minimal PATH that usually excludes
 /// `~/.cargo/bin` and Homebrew, so PATH alone is not enough — we also probe well-known install
@@ -431,26 +434,95 @@ pub fn locate_gitwt(config: &DeckConfig) -> DeckResult<PathBuf> {
         return Ok(p);
     }
 
-    // 2. PATH.
-    if let Some(p) = crate::process::which(BIN) {
-        return Ok(p);
+    discover_gitwt(
+        path_candidates,
+        common_install_dirs(),
+        login_shell_which,
+        probe_version,
+    )
+}
+
+/// Enumerate every PATH match: a colliding Windows Terminal wt.exe must not hide
+/// a genuine Worktrunk executable later on PATH.
+fn path_candidates(name: &str) -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .filter(|candidate| candidate.is_file())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A version-shaped string alone is not identity: Windows Terminal also has one.
+fn has_worktrunk_banner(banner: &str) -> bool {
+    banner
+        .lines()
+        .filter(|line| {
+            let Some(version) = line.trim().strip_prefix("wt v") else {
+                return false;
+            };
+            if version.is_empty()
+                || !version
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
+            {
+                return false;
+            }
+            let core = version.split(['-', '+']).next().unwrap_or_default();
+            let parts: Vec<_> = core.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        })
+        .count()
+        == 1
+}
+
+/// Discovery probes are injected so tests need not mutate the process-wide PATH.
+fn discover_gitwt(
+    which: impl Fn(&str) -> Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    login: impl Fn(&str) -> Option<PathBuf>,
+    probe: impl Fn(&Path) -> DeckResult<String>,
+) -> DeckResult<PathBuf> {
+    // Validate the ambiguous name on every host, not just Windows. Explicit
+    // overrides retain their existing behavior; git-wt retains precedence.
+    let accepted = |name: &str, path: &Path| {
+        name != WT_BIN || probe(path).is_ok_and(|banner| has_worktrunk_banner(&banner))
+    };
+    // 2. PATH. Prefer the legacy name when both are available.
+    for name in BINS {
+        for p in which(name) {
+            if accepted(name, &p) {
+                return Ok(p);
+            }
+        }
     }
 
     // 3. Well-known install locations.
-    for dir in common_install_dirs() {
-        let candidate = dir.join(BIN);
-        if candidate.is_file() {
-            return Ok(candidate);
+    for dir in dirs {
+        for name in BINS {
+            let candidate = dir.join(name);
+            if candidate.is_file() && accepted(name, &candidate) {
+                return Ok(candidate);
+            }
         }
     }
 
     // 4. A login shell, which has the user's real PATH.
-    if let Some(p) = login_shell_which() {
-        return Ok(p);
+    for name in BINS {
+        if let Some(p) = login(name) {
+            if accepted(name, &p) {
+                return Ok(p);
+            }
+        }
     }
 
     Err(DeckError::GitWtMissing(format!(
-        "could not find `{BIN}` on PATH or in the usual install directories. \
+        "could not find `{BIN}` or `{WT_BIN}` on PATH or in the usual install directories. \
          Install worktrunk (https://worktrunk.dev), or set the git-wt path in Settings."
     )))
 }
@@ -489,10 +561,10 @@ fn common_install_dirs() -> Vec<PathBuf> {
 /// Ask the user's login shell where `git-wt` is. Unix only — on Windows the process PATH is
 /// already the user PATH, so there is nothing extra to learn.
 #[cfg(not(windows))]
-fn login_shell_which() -> Option<PathBuf> {
+fn login_shell_which(name: &str) -> Option<PathBuf> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let out = command(&shell)
-        .args(["-lc", "command -v git-wt"])
+        .args(["-lc", &format!("command -v {name}")])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -503,7 +575,7 @@ fn login_shell_which() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn login_shell_which() -> Option<PathBuf> {
+fn login_shell_which(_name: &str) -> Option<PathBuf> {
     None
 }
 
@@ -792,6 +864,153 @@ mod tests {
         assert!(version_warning("wt v1.0.0").is_none());
         // An unparseable banner must not produce a spurious warning.
         assert!(version_warning("some custom build").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_discovery_skips_terminal_named_wt_for_real_worktrunk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("wtdeck-name-collision-{}", std::process::id()));
+        let terminal = root.join("terminal").join(WT_BIN);
+        let genuine = root.join("worktrunk").join(BIN);
+        for (path, banner) in [
+            (&terminal, "Windows Terminal 1.23.0"),
+            (&genuine, "wt v0.83.0"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{banner}'\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let result = discover_gitwt(
+            |name| {
+                (name == WT_BIN)
+                    .then(|| terminal.clone())
+                    .into_iter()
+                    .collect()
+            },
+            vec![genuine.parent().unwrap().to_path_buf()],
+            |_| None,
+            probe_version,
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(result.unwrap(), genuine);
+    }
+
+    #[test]
+    fn automatic_discovery_preserves_legacy_name_precedence() {
+        let result = discover_gitwt(
+            |name| vec![PathBuf::from("/tools").join(name)],
+            Vec::new(),
+            |_| panic!("PATH discovery must not invoke a login shell"),
+            |_| panic!("legacy git-wt must not need ambiguous-name validation"),
+        );
+        assert_eq!(result.unwrap(), PathBuf::from("/tools").join(BIN));
+    }
+
+    #[test]
+    fn automatic_discovery_reports_both_supported_names_when_missing() {
+        let error = discover_gitwt(|_| Vec::new(), Vec::new(), |_| None, |_| unreachable!())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if cfg!(windows) { "`wt.exe`" } else { "`wt`" }),
+            "{error}"
+        );
+        assert!(error.contains(BIN));
+    }
+
+    #[test]
+    fn automatic_discovery_falls_back_to_wt_in_login_shell() {
+        let wt = if cfg!(windows) { "wt.exe" } else { "wt" };
+        let expected = PathBuf::from("/shell-tools").join(wt);
+        let result = discover_gitwt(
+            |_| Vec::new(),
+            Vec::new(),
+            |name| (name == wt).then(|| expected.clone()),
+            |_| Ok("wt v0.83.0".into()),
+        );
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[test]
+    fn automatic_discovery_finds_wt_in_common_install_dirs() {
+        let wt = if cfg!(windows) { "wt.exe" } else { "wt" };
+        let dir = std::env::temp_dir().join(format!("wtdeck-wt-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = dir.join(wt);
+        std::fs::write(&expected, "fixture").unwrap();
+        let result = discover_gitwt(
+            |_| Vec::new(),
+            vec![dir.clone()],
+            |_| None,
+            |_| Ok("wt v0.83.0".into()),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[test]
+    fn automatic_discovery_falls_back_to_wt_on_path() {
+        let wt = if cfg!(windows) { "wt.exe" } else { "wt" };
+        let expected = PathBuf::from("/tools").join(wt);
+        let result = discover_gitwt(
+            |name| (name == wt).then(|| expected.clone()).into_iter().collect(),
+            Vec::new(),
+            |_| None,
+            |_| Ok("wt v0.83.0".into()),
+        );
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[test]
+    fn ambiguous_name_requires_one_worktrunk_version_line() {
+        for banner in [
+            "wt v0.83.0",
+            "notice\nwt v0.83.0\nupdate available",
+            "wt v0.84.0-beta.1",
+        ] {
+            assert!(has_worktrunk_banner(banner), "{banner}");
+        }
+        for banner in [
+            "Windows Terminal 1.23.0",
+            "1.23.0",
+            "",
+            "wt v",
+            "wt v0.83",
+            "wt v0.83.0\nwt v0.84.0",
+            "notice mentions wt v0.83.0",
+        ] {
+            assert!(!has_worktrunk_banner(banner), "{banner}");
+        }
+    }
+
+    #[test]
+    fn collision_search_continues_to_later_path_candidates() {
+        let terminal = PathBuf::from("terminal").join(WT_BIN);
+        let broken = PathBuf::from("broken").join(WT_BIN);
+        let genuine = PathBuf::from("worktrunk").join(WT_BIN);
+        let result = discover_gitwt(
+            |name| {
+                if name == WT_BIN {
+                    vec![terminal.clone(), broken.clone(), genuine.clone()]
+                } else {
+                    Vec::new()
+                }
+            },
+            Vec::new(),
+            |_| panic!("a later PATH match should win"),
+            |path| {
+                if path == terminal {
+                    Ok("Windows Terminal 1.23.0".into())
+                } else if path == broken {
+                    Err(DeckError::GitWtMissing("cannot execute".into()))
+                } else {
+                    Ok("wt v0.83.0".into())
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), genuine);
     }
 
     #[test]

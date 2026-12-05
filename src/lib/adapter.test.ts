@@ -4,6 +4,8 @@ import basic from "../../test/fixtures/list.basic.json";
 import full from "../../test/fixtures/list.full.json";
 import malformed from "../../test/fixtures/list.malformed.json";
 import unreadable from "../../test/fixtures/list.unreadable.json";
+import v2 from "../../test/fixtures/list.v2.json";
+import v2Malformed from "../../test/fixtures/list.v2.malformed.json";
 import { allWorktrees, toDeckSnapshot, toRepoResult } from "./adapter";
 import type { RawRepoResult, RawSnapshot } from "./ipc";
 
@@ -20,6 +22,126 @@ function okRepo(rows: unknown[], repo = "demo-app"): RawRepoResult {
 function snapshot(...repos: RawRepoResult[]): RawSnapshot {
   return { repos, generatedAt: 1_782_553_568_000 };
 }
+
+describe("toRepoResult — native schema 2", () => {
+  it("degrades malformed nested native fields without throwing or inventing paths", () => {
+    const raw = { ...okRepo(v2Malformed.items), listMetadata: v2Malformed };
+    expect(() => toRepoResult(raw)).not.toThrow();
+    const result = toRepoResult(raw);
+    expect(result.repo).toBe("demo-app");
+    expect(result.worktrees.map((w) => w.branch)).toEqual([
+      "feat/wrong-types", "feat/unresolved", "feat/future",
+    ]);
+    expect(result.worktrees[0]).toMatchObject({
+      isMain: false,
+      git: "clean",
+      head: { shortSha: "", message: "", timestamp: 0 },
+      diff: { added: 0, deleted: 0 },
+      main: { ahead: 0, behind: 0 },
+      remote: { ahead: 0, behind: 0 },
+      url: null,
+      urlActive: false,
+    });
+    expect(result.worktrees[1]).toMatchObject({
+      head: { shortSha: "", message: "", timestamp: 0 },
+      remote: null, git: "clean", diff: { added: 0, deleted: 0 },
+    });
+    expect(result.worktrees[2]).toMatchObject({
+      git: "untracked", main: { ahead: 2, behind: 3 }, remote: { ahead: 4, behind: 5 },
+    });
+  });
+
+  it("preserves every native tracked-change flag and upstream absence", () => {
+    for (const flag of ["staged", "modified", "renamed", "deleted"] as const) {
+      const row = {
+        ...v2.items[0],
+        worktree: { ...v2.items[0]!.worktree, changes: { untracked: true, [flag]: true } },
+      };
+      const [w] = toRepoResult({ ...okRepo([row]), listMetadata: v2 }).worktrees;
+      expect(w!.git).toBe("dirty");
+      expect(w!.changes[flag]).toBe(true);
+      expect(w!.remote).toBeNull();
+    }
+  });
+
+  it("reports explicit native tracked conflicts as dirty without changing the UI's flags", () => {
+    const row = {
+      ...v2.items[0],
+      worktree: {
+        ...v2.items[0]!.worktree,
+        changes: { ...v2.items[0]!.worktree.changes, conflicted: true },
+      },
+    };
+    const [w] = toRepoResult({ ...okRepo([row]), listMetadata: v2 }).worktrees;
+    expect(w!.git).toBe("dirty");
+    expect(w!.changes).toEqual({ staged: false, modified: false, untracked: false, renamed: false, deleted: false });
+  });
+
+  it("prefers envelope repo.forge.name without consulting schema-1 row metadata", () => {
+    const listMetadata = { ...v2, repo: { forge: { name: "demo-app" } } };
+    const rows = v2.items.map((row) => ({ ...row, repo: { name: "stale-row-name" } }));
+    const result = toRepoResult({ ...okRepo(rows, "different-folder"), listMetadata });
+    expect(result.repo).toBe("demo-app");
+    expect(result.worktrees.every((w) => w.repo === "demo-app")).toBe(true);
+  });
+
+  it("reads dev_server URL and listening, including the dashboard running count", () => {
+    const rows = [
+      { ...v2.items[0], dev_server: { url: "http://localhost:12107", listening: true } },
+      { ...v2.items[1], dev_server: { url: "http://localhost:12222", listening: false } },
+    ];
+    const raw = { ...okRepo(rows), listMetadata: v2 };
+    const snap = toDeckSnapshot(snapshot(raw));
+    expect(snap.repos[0]!.worktrees.map((w) => [w.url, w.urlActive])).toEqual([
+      ["http://localhost:12107", true],
+      ["http://localhost:12222", false],
+    ]);
+    expect(snap.runningCount).toBe(1);
+  });
+
+  it("never turns branch-only or path-less native rows into cards", () => {
+    const rows: unknown[] = [
+      ...v2.items,
+      { branch: "local-only", head: v2.items[0]!.head },
+      { branch: "remote-only", remote: "origin", head: null },
+      { branch: "bad-worktree", worktree: "unexpected" },
+      { branch: "empty-path", worktree: { path: "" } },
+      { branch: "wrong-path", worktree: { path: 42 } },
+      { branch: null, worktree: { path: "/repos/detached" } },
+      null,
+      "unexpected",
+    ];
+    expect(toRepoResult({ ...okRepo(rows), listMetadata: v2 }).worktrees.map((w) => w.branch))
+      .toEqual(["main", "feature/compat"]);
+  });
+
+  it("maps the native envelope's worktree facts into the existing UI shape", () => {
+    const raw = { ...okRepo(v2.items), listMetadata: v2 };
+    const result = toRepoResult(raw);
+    expect(result.worktrees).toHaveLength(2);
+    expect(result.worktrees[0]).toMatchObject({
+      branch: "main",
+      path: "/repos/demo-app",
+      isMain: true,
+      git: "clean",
+      head: {
+        shortSha: "f1342da",
+        message: "Initial fixture",
+        timestamp: Date.parse("2026-12-05T18:49:39Z") / 1000,
+      },
+    });
+    expect(result.worktrees[1]).toMatchObject({
+      branch: "feature/compat",
+      path: "/repos/demo-app.feature-compat",
+      isMain: false,
+      git: "dirty",
+      changes: { modified: true, untracked: true },
+      diff: { added: 2, deleted: 0 },
+      main: { ahead: 0, behind: 0 },
+      remote: null,
+    });
+  });
+});
 
 describe("toRepoResult — real worktrunk output", () => {
   const result = toRepoResult(okRepo(basic));

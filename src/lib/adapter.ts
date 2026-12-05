@@ -62,7 +62,9 @@ function isUsableRow(raw: unknown): raw is Record<string, unknown> {
  * Maps one worktrunk row onto {@link Worktree}.
  *
  * Field notes from real output (see `test/fixtures/README.md`):
- * - `main` is **absent on the main worktree** — there is nothing to compare against, so 0/0.
+ * - Schema 2 is selected by the validated envelope, never by guessing a row's fields.
+ * - Its head time is RFC 3339; the UI still receives Unix seconds.
+ * - Schema 1 `main` is **absent on the main worktree** — there is nothing to compare against, so 0/0.
  * - `remote` is absent when the branch has no upstream; that is `null`, not 0/0, because
  *   "no upstream" and "in sync with upstream" must render differently (REQ-2).
  * - `url` may be missing; only a string is a URL.
@@ -71,30 +73,38 @@ export function toWorktree(
   raw: Record<string, unknown>,
   repo: string,
   repoPath: string,
+  schema2 = false,
 ): Worktree {
-  const workingTree = obj(raw.working_tree);
-  const commit = obj(raw.commit);
+  const worktree = obj(raw.worktree);
+  const workingTree = obj(schema2 ? worktree.changes : raw.working_tree);
+  const commit = obj(schema2 ? raw.head : raw.commit);
   const diff = obj(workingTree.diff);
   const changes = toChanges(workingTree);
+  const devServer = obj(raw.dev_server);
+  const url = schema2 ? devServer.url : raw.url;
 
   return {
     repo,
     repoPath,
     branch: str(raw.branch),
-    path: str(raw.path),
-    isMain: bool(raw.is_main),
-    git: gitState(changes),
+    path: str(schema2 ? worktree.path : raw.path),
+    isMain: bool(schema2 ? worktree.main : raw.is_main),
+    git: schema2 && bool(workingTree.conflicted) ? "dirty" : gitState(changes),
     changes,
     diff: { added: num(diff.added), deleted: num(diff.deleted) },
-    main: aheadBehind(raw.main),
-    remote: isRecord(raw.remote) ? aheadBehind(raw.remote) : null,
+    main: aheadBehind(schema2 ? raw.default_branch : raw.main),
+    remote: isRecord(schema2 ? raw.upstream : raw.remote)
+      ? aheadBehind(schema2 ? raw.upstream : raw.remote)
+      : null,
     head: {
       shortSha: str(commit.short_sha),
-      message: str(commit.message),
-      timestamp: num(commit.timestamp),
+      message: str(schema2 ? commit.subject : commit.message),
+      timestamp: schema2
+        ? num(typeof commit.committed_at === "string" ? Date.parse(commit.committed_at) / 1000 : 0)
+        : num(commit.timestamp),
     },
-    url: typeof raw.url === "string" && raw.url.length > 0 ? raw.url : null,
-    urlActive: bool(raw.url_active),
+    url: typeof url === "string" && url.length > 0 ? url : null,
+    urlActive: bool(schema2 ? devServer.listening : raw.url_active),
   };
 }
 
@@ -126,12 +136,17 @@ function gitState(changes: WorkingTreeChanges): GitState {
  * Maps one repo's raw result. An `unreadable` repo keeps its error for the inline error row
  * (REQ-15); an `ok` repo yields its usable worktrees, skipping rows we cannot render.
  *
- * The display name prefers worktrunk's own `repo.name` over the directory name, so a repo
- * checked out under a different folder name still reads correctly.
+ * The display name prefers worktrunk's own `repo.name` (schema 1) or envelope
+ * `repo.forge.name` (schema 2) over the directory name, so a repo checked out under a
+ * different folder name still reads correctly.
  */
 export function toRepoResult(rawRepo: RawRepoResult): RepoResult {
   const rows = Array.isArray(rawRepo.worktrees) ? rawRepo.worktrees : [];
-  const repoName = repoDisplayName(rows) ?? rawRepo.repo;
+  const metadata = obj(rawRepo.listMetadata);
+  const schema2 = metadata.schema === 2;
+  const repoName = (schema2
+    ? str(obj(obj(metadata.repo).forge).name) || undefined
+    : repoDisplayName(rows)) ?? rawRepo.repo;
 
   if (rawRepo.load === "unreadable") {
     return {
@@ -149,7 +164,8 @@ export function toRepoResult(rawRepo: RawRepoResult): RepoResult {
     load: "ok",
     worktrees: rows
       .filter(isUsableRow)
-      .map((row) => toWorktree(row, repoName, rawRepo.repoPath)),
+      .filter((row) => !schema2 || str(obj(row.worktree).path).length > 0)
+      .map((row) => toWorktree(row, repoName, rawRepo.repoPath, schema2)),
   };
 }
 
