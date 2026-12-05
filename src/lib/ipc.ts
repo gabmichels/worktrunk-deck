@@ -39,6 +39,8 @@ const RawRepoResultSchema = z.object({
   load: z.enum(["ok", "unreadable"]),
   error: z.string().optional(),
   worktrees: z.array(z.unknown()),
+  // Opaque envelope context: worktrunk's schema is interpreted only by adapter.ts.
+  listMetadata: z.unknown().optional(),
 });
 
 const RawSnapshotSchema = z.object({

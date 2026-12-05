@@ -23,6 +23,36 @@ These deviate from a naive reading of plan §3.1 and the adapter must handle the
 - `worktree.state` appears only in unusual states (e.g. `"branch_worktree_mismatch"`).
 - `statusline` contains raw ANSI escapes; the deck renders its own status and ignores it.
 
+## Native schema 2 (worktrunk v0.83.0)
+
+- `list.v2.json`: recorded `wt -C <throwaway-repo> list --format json`, sanitized to
+  `/repos/demo-app`; two worktrees, one with tracked and untracked changes.
+- `list.v2.malformed.json`: hand-written negative cases for malformed nested fields,
+  unresolved/null facts, branch-only rows, and unknown future fields.
+- Additional tests modify the recorded fixture to exercise documented forge names, upstream
+  counts, dev-server listening states, and conflicts; these variants are synthetic, not captures.
+
+The field contract was checked against worktrunk's `src/commands/list/json_v2.rs` and the
+[published schema](https://worktrunk.dev/schema/list-v2.json): the root has `schema: 2` and
+`items`; repo metadata lives at `repo.forge`; rows carry `head`, `worktree.changes`,
+`default_branch`, `upstream`, and `dev_server.{url,listening}`. Rust validates the version and
+items array, forwarding the remaining envelope as opaque `listMetadata` through IPC. Only
+`adapter.ts` interprets the nested facts. No configuration or schema override is required.
+
+The existing UI has no unknown state: unresolved facts retain the adapter's existing zero /
+false / null fallbacks. Detached-HEAD and branch-only rows are not cards; native rows must have
+both a nonempty branch and a reported worktree path. Explicit tracked conflicts are dirty,
+but the five existing change flags are not expanded into a new UI surface.
+
+Opt-in real-CLI backend coverage (basic and `--full`):
+
+```sh
+cd src-tauri
+cargo test --locked --features gitwt-integration real_worktrunk_lists_repository
+# Optional read-only target; otherwise uses this repository:
+WTDECK_TEST_REPO=/path/to/throwaway-repo cargo test --locked --features gitwt-integration real_worktrunk_lists_repository
+```
+
 ## Re-capturing
 
 ```sh

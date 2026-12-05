@@ -1,0 +1,38 @@
+{
+  "schema": 2,
+  "repo": { "forge": { "name": 42 } },
+  "items": [
+    {
+      "branch": "feat/wrong-types",
+      "head": { "short_sha": 42, "subject": false, "committed_at": "not-a-date" },
+      "worktree": {
+        "path": "/repos/demo-app.wrong-types",
+        "main": "true",
+        "changes": { "staged": "true", "modified": null, "untracked": 1, "renamed": [], "deleted": {}, "conflicted": "true", "diff": { "added": "many", "deleted": null } }
+      },
+      "default_branch": { "ahead": "many", "behind": null },
+      "upstream": { "ahead": null, "behind": "many" },
+      "dev_server": { "url": 42, "listening": "true" }
+    },
+    {
+      "branch": "feat/unresolved",
+      "head": null,
+      "worktree": { "path": "/repos/demo-app.unresolved", "changes": null },
+      "default_branch": null,
+      "upstream": null,
+      "dev_server": null
+    },
+    {
+      "branch": "feat/future",
+      "head": "unexpected",
+      "worktree": { "path": "/repos/demo-app.future", "changes": { "untracked": true, "diff": null } },
+      "default_branch": { "ahead": 2, "behind": 3 },
+      "upstream": { "ahead": 4, "behind": 5 },
+      "future": { "anything": [1, 2] }
+    },
+    { "branch": "branch-only", "head": null },
+    { "branch": "wrong-path", "worktree": { "path": false } },
+    null,
+    "unexpected"
+  ]
+}

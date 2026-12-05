@@ -1,0 +1,97 @@
+{
+  "schema": 2,
+  "repo": {
+    "default_branch": "main"
+  },
+  "collected": {
+    "ci": false,
+    "summary": false
+  },
+  "items": [
+    {
+      "branch": "main",
+      "head": {
+        "sha": "f1342daf3535400f1baa6d5c313b7591da6d5dc0",
+        "short_sha": "f1342da",
+        "subject": "Initial fixture",
+        "committed_at": "2026-12-05T18:49:39Z"
+      },
+      "worktree": {
+        "path": "/repos/demo-app",
+        "modified_at": "2026-12-05T18:49:39Z",
+        "main": true,
+        "current": true,
+        "previous": true,
+        "detached": false,
+        "branch_mismatch": false,
+        "duplicate_branch": false,
+        "changes": {
+          "staged": false,
+          "modified": false,
+          "untracked": false,
+          "renamed": false,
+          "deleted": false,
+          "conflicted": false,
+          "diff": {
+            "added": 0,
+            "deleted": 0
+          }
+        }
+      },
+      "display": {
+        "state": "is_main",
+        "symbols": "^",
+        "statusline": "main  \u001b[2m^\u001b[22m"
+      }
+    },
+    {
+      "branch": "feature/compat",
+      "head": {
+        "sha": "f1342daf3535400f1baa6d5c313b7591da6d5dc0",
+        "short_sha": "f1342da",
+        "subject": "Initial fixture",
+        "committed_at": "2026-12-05T18:49:39Z"
+      },
+      "worktree": {
+        "path": "/repos/demo-app.feature-compat",
+        "modified_at": "2026-12-05T18:49:40Z",
+        "main": false,
+        "current": false,
+        "previous": false,
+        "detached": false,
+        "branch_mismatch": false,
+        "duplicate_branch": false,
+        "changes": {
+          "staged": false,
+          "modified": true,
+          "untracked": true,
+          "renamed": false,
+          "deleted": false,
+          "conflicted": false,
+          "diff": {
+            "added": 2,
+            "deleted": 0
+          }
+        }
+      },
+      "default_branch": {
+        "ahead": 0,
+        "behind": 0,
+        "diff": {
+          "added": 0,
+          "deleted": 0
+        },
+        "orphan": false,
+        "integration": {
+          "reason": "same_commit"
+        },
+        "merge_conflicts": false
+      },
+      "display": {
+        "state": "same_commit",
+        "symbols": "!?\u2013",
+        "statusline": "feature/compat  \u001b[36m!\u001b[39m\u001b[36m?\u001b[39m\u001b[2m\u2013\u001b[22m  @\u001b[32m+2\u001b[0m"
+      }
+    }
+  ]
+}

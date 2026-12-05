@@ -159,7 +159,9 @@ pub async fn run_checked(
 /// Returned **unexpanded**, template braces and all: it is display text for Settings, never
 /// something to run. Running it is worktrunk's job — see `dev_argv`.
 pub async fn dev_alias(bin: &Path, repo: &Path) -> Option<String> {
-    let result = run(bin, repo, Subcommand::ConfigAliasShow, &[]).await.ok()?;
+    let result = run(bin, repo, Subcommand::ConfigAliasShow, &[])
+        .await
+        .ok()?;
     if !result.ok {
         return None;
     }
@@ -353,13 +355,19 @@ mod alias_tests {
     #[test]
     fn fills_the_port_into_a_real_template() {
         assert_eq!(
-            fill_dev_template("pnpm --filter web dev -- --port {{ branch | hash_port }}", 12760)
-                .as_deref(),
+            fill_dev_template(
+                "pnpm --filter web dev -- --port {{ branch | hash_port }}",
+                12760
+            )
+            .as_deref(),
             Some("pnpm --filter web dev -- --port 12760")
         );
         assert_eq!(
-            fill_dev_template("pnpm --filter web exec next dev -p {{branch|hash_port}}", 10766)
-                .as_deref(),
+            fill_dev_template(
+                "pnpm --filter web exec next dev -p {{branch|hash_port}}",
+                10766
+            )
+            .as_deref(),
             Some("pnpm --filter web exec next dev -p 10766")
         );
     }
@@ -367,7 +375,10 @@ mod alias_tests {
     /// A template with no placeholder at all is still a usable command.
     #[test]
     fn a_template_without_a_placeholder_is_left_alone() {
-        assert_eq!(fill_dev_template("pnpm dev", 12760).as_deref(), Some("pnpm dev"));
+        assert_eq!(
+            fill_dev_template("pnpm dev", 12760).as_deref(),
+            Some("pnpm dev")
+        );
     }
 
     /// Anything beyond the one expression we understand must produce nothing rather than a
@@ -417,6 +428,9 @@ pub struct RawRepoResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub worktrees: Vec<serde_json::Value>,
+    /// Opaque list-envelope context; only the frontend adapter interprets its fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_metadata: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -434,6 +448,7 @@ impl RawRepoResult {
             load: "unreadable",
             error: Some(error),
             worktrees: Vec::new(),
+            list_metadata: None,
         }
     }
 }
@@ -491,18 +506,50 @@ async fn list_one(bin: &Path, repo: &Path, full: bool) -> RawRepoResult {
         Err(e) => return RawRepoResult::unreadable(repo, e.to_string()),
     };
 
-    match serde_json::from_str::<serde_json::Value>(&stdout) {
+    parse_list_output(repo, &stdout)
+}
+
+fn parse_list_output(repo: &Path, stdout: &str) -> RawRepoResult {
+    match serde_json::from_str::<serde_json::Value>(stdout) {
         Ok(serde_json::Value::Array(rows)) => RawRepoResult {
             repo: display_name(repo),
             repo_path: repo.to_string_lossy().into_owned(),
             load: "ok",
             error: None,
             worktrees: rows,
+            list_metadata: None,
         },
+        Ok(serde_json::Value::Object(mut envelope))
+            if envelope.get("schema").and_then(serde_json::Value::as_u64) == Some(2)
+                && envelope.get("items").is_some_and(serde_json::Value::is_array) =>
+        {
+            let serde_json::Value::Array(rows) = envelope.remove("items").unwrap() else {
+                unreachable!("items was validated as an array");
+            };
+            RawRepoResult {
+                repo: display_name(repo),
+                repo_path: repo.to_string_lossy().into_owned(),
+                load: "ok",
+                error: None,
+                worktrees: rows,
+                list_metadata: Some(serde_json::Value::Object(envelope)),
+            }
+        }
+        Ok(serde_json::Value::Object(envelope)) => {
+            let error = if envelope.get("schema").and_then(serde_json::Value::as_u64) != Some(2) {
+                format!(
+                    "unsupported or missing schema in `worktrunk list --format json`: {}; expected schema 2 or a schema-1 array",
+                    envelope.get("schema").map(serde_json::Value::to_string).unwrap_or_else(|| "missing".into())
+                )
+            } else {
+                "expected an items array in schema-2 `worktrunk list --format json` output".into()
+            };
+            RawRepoResult::unreadable(repo, error)
+        }
         Ok(other) => RawRepoResult::unreadable(
             repo,
             format!(
-                "expected a JSON array from `git-wt list --format json`, got {}",
+                "expected a schema-1 JSON array or schema-2 envelope from `worktrunk list --format json`, got {}",
                 kind_of(&other)
             ),
         ),
@@ -576,6 +623,91 @@ mod tests {
         assert_eq!(argv[1], "/repos/demo");
         assert_eq!(argv[2], "list");
         assert_eq!(&argv[3..], &["--format".to_string(), "json".to_string()]);
+    }
+
+    /// Opt-in integration coverage uses a real installed CLI, never a schema override.
+    #[cfg(feature = "gitwt-integration")]
+    #[tokio::test]
+    async fn real_worktrunk_lists_repository() {
+        let repo = std::env::var_os("WTDECK_TEST_REPO")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .to_path_buf()
+            });
+        let config = DeckConfig::default();
+        let bin = crate::config::locate_gitwt(&config)
+            .expect("install wt or git-wt for integration tests");
+        for full in [false, true] {
+            let r = list_one(&bin, &repo, full).await;
+            assert_eq!(r.load, "ok", "{:?}", r.error);
+            assert!(!r.worktrees.is_empty());
+        }
+    }
+
+    #[test]
+    fn schema_one_arrays_are_unchanged_and_have_no_envelope_metadata() {
+        for fixture in [include_str!("../../test/fixtures/list.basic.json"), "[]"] {
+            let r = parse_list_output(Path::new("/repos/demo-app"), fixture);
+            assert_eq!(r.load, "ok");
+            assert!(r.error.is_none());
+            assert_eq!(
+                serde_json::to_value(&r.worktrees).unwrap(),
+                serde_json::from_str::<serde_json::Value>(fixture).unwrap()
+            );
+            assert!(serde_json::to_value(&r)
+                .unwrap()
+                .get("listMetadata")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_json_and_non_container_roots_are_unreadable() {
+        for input in ["{", "null", "true", "42", "\"unexpected\""] {
+            let r = parse_list_output(Path::new("/repos/demo-app"), input);
+            assert_eq!(r.load, "unreadable", "{input}");
+            assert!(r.error.is_some());
+            assert!(r.worktrees.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_envelopes_report_schema_or_items_instead_of_blank_success() {
+        for input in [
+            r#"{"items":[]}"#,
+            r#"{"schema":"2","items":[]}"#,
+            r#"{"schema":3,"items":[]}"#,
+            r#"{"schema":1,"items":[]}"#,
+        ] {
+            let r = parse_list_output(Path::new("/repos/demo-app"), input);
+            assert_eq!(r.load, "unreadable", "{input}");
+            assert!(r.error.unwrap().contains("schema"), "{input}");
+        }
+        for input in [
+            r#"{"schema":2}"#,
+            r#"{"schema":2,"items":null}"#,
+            r#"{"schema":2,"items":{}}"#,
+        ] {
+            let r = parse_list_output(Path::new("/repos/demo-app"), input);
+            assert_eq!(r.load, "unreadable", "{input}");
+            assert!(r.worktrees.is_empty());
+            assert!(r.error.unwrap().contains("items"), "{input}");
+        }
+    }
+
+    #[test]
+    fn native_schema_two_preserves_items_and_envelope_metadata() {
+        let fixture = include_str!("../../test/fixtures/list.v2.json");
+        let r = parse_list_output(Path::new("/repos/demo-app"), fixture);
+        assert_eq!(r.load, "ok", "{:?}", r.error);
+        let expected: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(r.worktrees, expected["items"].as_array().unwrap().clone());
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire["listMetadata"]["schema"], 2);
+        assert_eq!(wire["listMetadata"]["repo"], expected["repo"]);
     }
 
     #[tokio::test]
